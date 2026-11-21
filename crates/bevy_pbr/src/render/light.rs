@@ -2964,6 +2964,19 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
 ) {
     let view_lights = view.into_inner();
 
+    // A view with no shadow maps to draw records nothing. Leave before the
+    // command encoder is made, so that the view hands in no empty command
+    // buffer for the pass: every command buffer costs time to finish and to
+    // submit, and a camera that draws only unlit geometry would otherwise pay
+    // for two of them every frame.
+    if !view_lights
+        .lights
+        .iter()
+        .any(|view_light_entity| view_light_query.contains(*view_light_entity))
+    {
+        return;
+    }
+
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let time_span = diagnostics.time_span(ctx.command_encoder(), "per_view_shadow_pass");
