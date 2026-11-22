@@ -63,8 +63,8 @@ use bevy_render::{
     renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
     settings::WgpuFeatures,
     view::{
-        ExtractedView, NoIndirectDrawing, RenderVisibilityRanges, RetainedViewEntity, ViewUniform,
-        ViewUniformOffset, ViewUniforms,
+        ExtractedView, KeptView, NoIndirectDrawing, RenderVisibilityRanges, RetainedViewEntity,
+        ViewUniform, ViewUniformOffset, ViewUniforms,
     },
     GpuResourceAppExt, Render, RenderApp, RenderSystems,
 };
@@ -2213,7 +2213,7 @@ impl UniformAllocationPipelines {
 )]
 pub fn prepare_preprocess_bind_groups(
     mut commands: Commands,
-    views: Query<(Entity, &ExtractedView)>,
+    views: Query<(Entity, &ExtractedView), Without<KeptView>>,
     view_depth_pyramids: Query<(&ViewDepthPyramid, &PreviousViewUniformOffset)>,
     render_device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,

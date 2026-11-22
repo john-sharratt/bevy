@@ -56,7 +56,7 @@ use bevy_render::{
     batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreprocessingSupport},
     camera::SortedCameras,
     mesh::allocator::MeshAllocator,
-    view::{NoIndirectDrawing, RetainedViewEntity},
+    view::{KeptView, NoIndirectDrawing, RetainedViewEntity},
 };
 use bevy_render::{
     mesh::RenderMesh,
@@ -1030,6 +1030,27 @@ pub fn shadows_drawn(asked: bool, made: bool, moved: bool, all_anew: bool) -> bo
     asked || made || moved || all_anew
 }
 
+/// A light's shadow views, drawn this frame or kept: drawn views join `drawn_views`, the
+/// frame's shadow run; kept views are marked [`KeptView`], so that nothing is batched,
+/// written or bound for them until they are drawn again.
+fn draw_or_keep(
+    commands: &mut Commands,
+    views: &[Entity],
+    drawn: bool,
+    drawn_views: &mut Vec<Entity>,
+) {
+    for &view in views {
+        if drawn {
+            commands.entity(view).remove::<KeptView>();
+        } else {
+            commands.entity(view).insert(KeptView);
+        }
+    }
+    if drawn {
+        drawn_views.extend_from_slice(views);
+    }
+}
+
 /// The render-world root view that every point and spot light shadow view is rendered
 /// under: one run of [`Core3dShadows`] a frame, for this view, renders them all.
 #[derive(Resource, Clone, Copy)]
@@ -1719,10 +1740,12 @@ pub fn prepare_lights(
             );
         }
 
-        if shadows_drawn(light.redraw_shadows, made, moved, all_points_anew) {
-            point_and_spot_shadow_views
-                .extend(point_and_spot_light_view_entities.0.iter().copied());
-        }
+        draw_or_keep(
+            &mut commands,
+            &point_and_spot_light_view_entities.0,
+            shadows_drawn(light.redraw_shadows, made, moved, all_points_anew),
+            &mut point_and_spot_shadow_views,
+        );
 
         // Initialize the shadow render phases. We have to do this even if we've
         // already created the views in order to clear out old data.
@@ -1802,10 +1825,12 @@ pub fn prepare_lights(
             );
         }
 
-        if shadows_drawn(light.redraw_shadows, made, moved, all_spots_anew) {
-            point_and_spot_shadow_views
-                .extend(point_and_spot_light_view_entities.0.iter().copied());
-        }
+        draw_or_keep(
+            &mut commands,
+            &point_and_spot_light_view_entities.0,
+            shadows_drawn(light.redraw_shadows, made, moved, all_spots_anew),
+            &mut point_and_spot_shadow_views,
+        );
 
         shadow_render_phases.prepare_for_new_frame(
             retained_view_entity,
@@ -3328,5 +3353,39 @@ mod redraw_tests {
         assert!(shadows_drawn(false, true, false, false));
         assert!(shadows_drawn(false, false, true, false));
         assert!(shadows_drawn(false, false, false, true));
+    }
+
+    /// Runs `draw_or_keep` over `views` and gives back the frame's drawn views.
+    fn drawn_after(world: &mut World, views: &[Entity], drawn: bool) -> Vec<Entity> {
+        let mut drawn_views = Vec::new();
+        let mut state: SystemState<Commands> = SystemState::new(world);
+        let mut commands = state.get_mut(world).unwrap();
+        draw_or_keep(&mut commands, views, drawn, &mut drawn_views);
+        state.apply(world);
+        drawn_views
+    }
+
+    #[test]
+    fn kept_views_are_marked_and_left_out_and_drawn_views_unmarked_and_run() {
+        let mut world = World::new();
+        let views: Vec<Entity> = (0..6).map(|_| world.spawn_empty().id()).collect();
+        let kept = |world: &World| {
+            views
+                .iter()
+                .filter(|v| world.get::<KeptView>(**v).is_some())
+                .count()
+        };
+
+        // Kept: every face marked, none in the run
+        assert_eq!(drawn_after(&mut world, &views, false), Vec::<Entity>::new());
+        assert_eq!(kept(&world), 6);
+
+        // Kept again: still marked
+        assert_eq!(drawn_after(&mut world, &views, false), Vec::<Entity>::new());
+        assert_eq!(kept(&world), 6);
+
+        // Drawn: every face in the run, in order, and none marked
+        assert_eq!(drawn_after(&mut world, &views, true), views);
+        assert_eq!(kept(&world), 0);
     }
 }
