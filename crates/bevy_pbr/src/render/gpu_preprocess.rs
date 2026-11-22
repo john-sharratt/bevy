@@ -995,8 +995,6 @@ pub fn early_gpu_preprocess(
     pass_span.end(&mut compute_pass);
 }
 
-/// A helper function that returns all the shadow cascades that need to be
-/// rendered for the given view, as well as the view itself.
 /// The views a run of a schedule for `view_entity` preprocesses: the view itself, the
 /// directional shadow cascades of a camera, and every point and spot light shadow view for
 /// the [`PointAndSpotShadowRoot`](super::PointAndSpotShadowRoot).
