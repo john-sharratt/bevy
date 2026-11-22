@@ -100,7 +100,7 @@ use crate::{deferred::DeferredPbrLightingPlugin, gpu::extract_clusters_for_gpu_c
 use bevy_app::prelude::*;
 use bevy_asset::{AssetApp, AssetPath, Assets, Handle, RenderAssetUsages};
 use bevy_core_pipeline::mip_generation::experimental::depth::early_downsample_depth;
-use bevy_core_pipeline::schedule::{Core3d, Core3dSystems};
+use bevy_core_pipeline::schedule::{Core3d, Core3dShadows, Core3dSystems};
 use bevy_ecs::prelude::*;
 use bevy_image::{Image, ImageSampler};
 use bevy_material::AlphaMode;
@@ -407,28 +407,23 @@ impl Plugin for PbrPlugin {
         render_app
             .world_mut()
             .add_observer(remove_point_and_spot_light_view_entities);
+        init_point_and_spot_shadow_root(render_app.world_mut());
 
-        render_app.add_systems(
-            Core3d,
-            (
-                per_view_shadow_pass::<EARLY_SHADOW_PASS>
-                    .after(early_prepass_build_indirect_parameters)
-                    .before(early_downsample_depth)
-                    .before(per_view_shadow_pass::<LATE_SHADOW_PASS>),
-                per_view_shadow_pass::<LATE_SHADOW_PASS>
-                    .after(late_prepass_build_indirect_parameters)
-                    .before(main_build_indirect_parameters)
-                    .before(Core3dSystems::MainPass),
-                shared_shadow_pass::<EARLY_SHADOW_PASS>
-                    .after(early_prepass_build_indirect_parameters)
-                    .before(early_downsample_depth)
-                    .before(shared_shadow_pass::<LATE_SHADOW_PASS>),
-                shared_shadow_pass::<LATE_SHADOW_PASS>
-                    .after(late_prepass_build_indirect_parameters)
-                    .before(main_build_indirect_parameters)
-                    .before(Core3dSystems::MainPass),
-            ),
-        );
+        render_app
+            .add_systems(
+                Core3d,
+                (
+                    per_view_shadow_pass::<EARLY_SHADOW_PASS>
+                        .after(early_prepass_build_indirect_parameters)
+                        .before(early_downsample_depth)
+                        .before(per_view_shadow_pass::<LATE_SHADOW_PASS>),
+                    per_view_shadow_pass::<LATE_SHADOW_PASS>
+                        .after(late_prepass_build_indirect_parameters)
+                        .before(main_build_indirect_parameters)
+                        .before(Core3dSystems::MainPass),
+                ),
+            )
+            .add_systems(Core3dShadows, point_and_spot_shadow_pass);
     }
 
     fn finish(&self, app: &mut App) {

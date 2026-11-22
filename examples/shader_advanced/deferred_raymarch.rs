@@ -12,11 +12,11 @@ use bevy::{
             DEFERRED_LIGHTING_PASS_ID_FORMAT, DEFERRED_PREPASS_FORMAT,
         },
         prepass::{DeferredPrepass, DepthPrepass, ViewPrepassTextures},
-        Core3d, Core3dSystems, FullscreenShader,
+        Core3d, Core3dShadows, Core3dSystems, FullscreenShader,
     },
     pbr::{
-        per_view_shadow_pass, shared_shadow_pass, DefaultOpaqueRendererMethod, ShadowView,
-        ViewLightEntities, LATE_SHADOW_PASS,
+        per_view_shadow_pass, point_and_spot_shadow_pass, DefaultOpaqueRendererMethod,
+        PointAndSpotShadowViews, ShadowView, ViewLightEntities, LATE_SHADOW_PASS,
     },
     prelude::*,
     render::{
@@ -112,10 +112,11 @@ impl Plugin for DeferredRaymarchPlugin {
                     raymarch_directional_shadow_pass
                         .after(per_view_shadow_pass::<LATE_SHADOW_PASS>)
                         .before(Core3dSystems::MainPass),
-                    raymarch_shared_shadow_pass
-                        .after(shared_shadow_pass::<LATE_SHADOW_PASS>)
-                        .before(Core3dSystems::MainPass),
                 ),
+            )
+            .add_systems(
+                Core3dShadows,
+                raymarch_point_and_spot_shadow_pass.after(point_and_spot_shadow_pass),
             );
     }
 }
@@ -329,8 +330,9 @@ fn raymarch_directional_shadow_pass(
     }
 }
 
-fn raymarch_shared_shadow_pass(
-    view: ViewQuery<(&ShadowView, &ViewUniformOffset)>,
+fn raymarch_point_and_spot_shadow_pass(
+    root: ViewQuery<&PointAndSpotShadowViews>,
+    shadow_views: Query<(&ShadowView, &ViewUniformOffset)>,
     pipeline: Option<Res<RaymarchShadowPipeline>>,
     pipeline_cache: Res<PipelineCache>,
     view_uniforms: Res<ViewUniforms>,
@@ -344,17 +346,21 @@ fn raymarch_shared_shadow_pass(
         return;
     };
 
-    let (shadow_view, view_uniform_offset) = view.into_inner();
-    draw_raymarch_shadow(
-        &mut ctx,
-        &pipeline_cache,
-        &pipeline.layout,
-        &view_uniforms,
-        &globals,
-        render_pipeline,
-        shadow_view,
-        view_uniform_offset,
-    );
+    for view in root.into_inner().0.iter().copied() {
+        let Ok((shadow_view, view_uniform_offset)) = shadow_views.get(view) else {
+            continue;
+        };
+        draw_raymarch_shadow(
+            &mut ctx,
+            &pipeline_cache,
+            &pipeline.layout,
+            &view_uniforms,
+            &globals,
+            render_pipeline,
+            shadow_view,
+            view_uniform_offset,
+        );
+    }
 }
 
 fn draw_raymarch_shadow(

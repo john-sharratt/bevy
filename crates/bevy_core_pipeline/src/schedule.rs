@@ -72,6 +72,32 @@ impl Core3d {
     }
 }
 
+/// Schedule label for the shadow maps of point and spot lights.
+///
+/// Point and spot light shadow maps belong to no camera. All of them are rendered by one
+/// run of this schedule a frame, for one root view that lists every point and spot light
+/// shadow view, rather than by a run of [`Core3d`] for each shadow view: a point light's
+/// shadow map is six views, and a run of the whole of `Core3d` for each was most of the
+/// CPU cost of a scene with a few shadowed point lights. It holds only what a shadow view
+/// needs: GPU mesh preprocessing and the shadow pass.
+#[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct Core3dShadows;
+
+impl Core3dShadows {
+    pub fn base_schedule() -> Schedule {
+        use bevy_ecs::schedule::ScheduleBuildSettings;
+
+        let mut schedule = Schedule::new(Self);
+
+        schedule.set_build_settings(ScheduleBuildSettings {
+            auto_insert_apply_deferred: false,
+            ..Default::default()
+        });
+
+        schedule
+    }
+}
+
 /// Schedule label for the Core 2D rendering pipeline.
 #[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Core2d;

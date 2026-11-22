@@ -10,7 +10,7 @@ use bevy_camera::visibility::{
 };
 use bevy_camera::{Camera, Camera3d, RenderTarget, ShadowLodOrigin};
 use bevy_color::ColorToComponents;
-use bevy_core_pipeline::schedule::RootNonCameraView;
+use bevy_core_pipeline::schedule::{Core3dShadows, RootNonCameraView};
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::schedule::ScheduleLabel;
 use bevy_ecs::system::SystemChangeTick;
@@ -1000,6 +1000,29 @@ pub struct ShadowView {
     pub pass_name: String,
 }
 
+/// The render-world root view that every point and spot light shadow view is rendered
+/// under: one run of [`Core3dShadows`] a frame, for this view, renders them all.
+#[derive(Resource, Clone, Copy)]
+pub struct PointAndSpotShadowRoot(pub Entity);
+
+/// On the [`PointAndSpotShadowRoot`]: the point and spot light shadow views to render this
+/// frame, each face of a point light's cube one of them. `prepare_lights` writes it each
+/// frame from the lights that cast shadows, so the view of a light that has gone is not in
+/// it.
+#[derive(Component, Default)]
+pub struct PointAndSpotShadowViews(pub Vec<Entity>);
+
+/// Spawns the [`PointAndSpotShadowRoot`] in the render world.
+pub fn init_point_and_spot_shadow_root(world: &mut World) {
+    let root = world
+        .spawn((
+            RootNonCameraView(Core3dShadows.intern()),
+            PointAndSpotShadowViews::default(),
+        ))
+        .id();
+    world.insert_resource(PointAndSpotShadowRoot(root));
+}
+
 #[derive(Component)]
 pub struct ViewShadowBindings {
     pub point_light_depth_texture: Texture,
@@ -1115,9 +1138,10 @@ pub fn prepare_lights(
         Query<&mut DirectionalLightViewEntities>,
     ),
     sorted_cameras: Res<SortedCameras>,
-    (gpu_preprocessing_support, decals): (
+    (gpu_preprocessing_support, decals, shadow_root): (
         Res<GpuPreprocessingSupport>,
         Option<Res<RenderClusteredDecals>>,
+        Res<PointAndSpotShadowRoot>,
     ),
     (existing_shadow_views, mut light_key_cache, mut specialized_shadow_material_pipeline_cache): (
         Query<&ShadowView>,
@@ -1575,6 +1599,10 @@ pub fn prepare_lights(
 
     let mut live_views = EntityHashSet::with_capacity(views_count);
 
+    // Every point and spot light shadow view this frame, which the one run of
+    // `Core3dShadows` renders
+    let mut point_and_spot_shadow_views = Vec::new();
+
     // TODO: this should select lights based on relevance to the view instead of the first ones that show up in a query
     for light_entity in point_light_entities
         .iter()
@@ -1635,6 +1663,8 @@ pub fn prepare_lights(
                 gpu_preprocessing_support.max_supported_mode,
             );
         }
+
+        point_and_spot_shadow_views.extend(point_and_spot_light_view_entities.0.iter().copied());
 
         // Initialize the shadow render phases. We have to do this even if we've
         // already created the views in order to clear out old data.
@@ -1708,12 +1738,18 @@ pub fn prepare_lights(
             );
         }
 
+        point_and_spot_shadow_views.extend(point_and_spot_light_view_entities.0.iter().copied());
+
         shadow_render_phases.prepare_for_new_frame(
             retained_view_entity,
             gpu_preprocessing_support.max_supported_mode,
         );
         live_shadow_mapping_lights.insert(retained_view_entity);
     }
+
+    commands
+        .entity(shadow_root.0)
+        .insert(PointAndSpotShadowViews(point_and_spot_shadow_views));
 
     // set up light data for each view
     for (
@@ -2236,7 +2272,6 @@ fn create_point_shadow_maps(
                 face_index,
             },
             (*light_render_layers).clone(),
-            RootNonCameraView(Core3d.intern()),
         ));
 
         if !matches!(
@@ -2329,7 +2364,6 @@ fn create_spot_shadow_map(
             light_entity: *light_entity,
         },
         (*light_render_layers).clone(),
-        RootNonCameraView(Core3d.intern()),
     ));
 
     if !matches!(
@@ -2918,26 +2952,77 @@ impl CachedRenderPipelinePhaseItem for Shadow {
 pub const EARLY_SHADOW_PASS: bool = false;
 pub const LATE_SHADOW_PASS: bool = true;
 
-/// Renders the shadow maps that aren't associated with a specific view.
-///
-/// At present, these consist of the point and spot light shadow maps.
-pub fn shared_shadow_pass<const IS_LATE: bool>(
+/// Renders the shadow maps that aren't associated with a specific view: the point and spot
+/// light shadow maps, every one of them, in the one run of [`Core3dShadows`] for the
+/// [`PointAndSpotShadowRoot`]. Each view's indirect parameters are built here, as a camera's
+/// run does for its directional cascades, since a shadow view is not a root view. Point and
+/// spot shadow views have no occlusion culling, so there is no late pass.
+pub fn point_and_spot_shadow_pass(
     world: &World,
-    view_light_query: ViewQuery<(Entity, &ShadowView, &ExtractedView, Has<OcclusionCulling>)>,
+    root: ViewQuery<&PointAndSpotShadowViews>,
+    view_light_query: Query<(
+        &ShadowView,
+        &ExtractedView,
+        Has<PreprocessBindGroups>,
+        Has<SkipGpuPreprocess>,
+        Has<NoIndirectDrawing>,
+    )>,
     shadow_render_phases: Res<ViewBinnedRenderPhases<Shadow>>,
+    preprocess_pipelines: Option<Res<PreprocessPipelines>>,
+    build_indirect_params_bind_groups: Option<Res<BuildIndirectParametersBindGroups>>,
+    pipeline_cache: Res<PipelineCache>,
+    indirect_parameters_buffers: Option<Res<IndirectParametersBuffers>>,
+    build_indirect_parameters_metadata: Option<Res<BuildIndirectParametersMetadata>>,
     mut ctx: RenderContext,
 ) {
-    let (view_light_entity, view_light, extracted_light_view, occlusion_culling) =
-        view_light_query.into_inner();
-    view_shadow_pass::<IS_LATE>(
-        view_light_entity,
-        view_light,
-        extracted_light_view,
-        occlusion_culling,
-        world,
-        &shadow_render_phases,
-        &mut ctx,
-    );
+    let shadow_views = root.into_inner();
+
+    let diagnostics = ctx.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let time_span = diagnostics.time_span(ctx.command_encoder(), "point_and_spot_shadow_pass");
+
+    for view_light_entity in shadow_views.0.iter().copied() {
+        let Ok((
+            view_light,
+            extracted_light_view,
+            has_preprocess_bind_groups,
+            has_skip_gpu_preprocess,
+            has_no_indirect_drawing,
+        )) = view_light_query.get(view_light_entity)
+        else {
+            continue;
+        };
+
+        if has_preprocess_bind_groups
+            && !has_skip_gpu_preprocess
+            && !has_no_indirect_drawing
+            && let (Some(preprocess_pipelines), Some(build_indirect_parameters_metadata)) =
+                (&preprocess_pipelines, &build_indirect_parameters_metadata)
+        {
+            run_build_indirect_parameters(
+                &mut ctx,
+                extracted_light_view.retained_view_entity,
+                build_indirect_params_bind_groups.as_deref(),
+                &pipeline_cache,
+                indirect_parameters_buffers.as_deref(),
+                build_indirect_parameters_metadata,
+                &preprocess_pipelines.early_phase,
+                "early_point_and_spot_shadow_indirect_parameters_building",
+            );
+        }
+
+        view_shadow_pass::<EARLY_SHADOW_PASS>(
+            view_light_entity,
+            view_light,
+            extracted_light_view,
+            false,
+            world,
+            &shadow_render_phases,
+            &mut ctx,
+        );
+    }
+
+    time_span.end(ctx.command_encoder());
 }
 
 /// Renders the shadow maps that are associated with a specific view.

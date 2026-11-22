@@ -18,7 +18,7 @@ use bevy_core_pipeline::{
         DeferredPrepass, DepthPrepass, MotionVectorPrepass, NormalPrepass, PreviousViewData,
         PreviousViewUniformOffset, PreviousViewUniforms,
     },
-    schedule::{Core3d, Core3dSystems},
+    schedule::{Core3d, Core3dShadows, Core3dSystems},
 };
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
@@ -79,7 +79,7 @@ use crate::{
     PreviousMeshInputUniform,
 };
 
-use super::{ShadowView, ViewLightEntities};
+use super::{point_and_spot_shadow_pass, PointAndSpotShadowViews, ShadowView, ViewLightEntities};
 
 /// The GPU workgroup size.
 const WORKGROUP_SIZE: usize = 64;
@@ -576,6 +576,14 @@ impl Plugin for GpuMeshPreprocessPlugin {
                         .after(late_deferred_prepass)
                         .before(Core3dSystems::MainPass),
                 ),
+            )
+            // The point and spot light shadow views are preprocessed together, in the one
+            // run of `Core3dShadows`, before their shadow pass
+            .add_systems(
+                Core3dShadows,
+                (allocate_uniforms, unpack_bins, early_gpu_preprocess)
+                    .chain()
+                    .before(point_and_spot_shadow_pass),
             );
     }
 }
@@ -587,7 +595,10 @@ impl Plugin for GpuMeshPreprocessPlugin {
 /// performing this on the GPU, we avoid having to traverse every visible mesh
 /// on the CPU every frame.
 pub fn allocate_uniforms(
-    current_view: ViewQuery<Option<&ViewLightEntities>, Without<SkipGpuPreprocess>>,
+    current_view: ViewQuery<
+        (Option<&ViewLightEntities>, Option<&PointAndSpotShadowViews>),
+        Without<SkipGpuPreprocess>,
+    >,
     view_query: Query<&ExtractedView, Without<SkipGpuPreprocess>>,
     light_query: Query<&LightEntity>,
     batched_instance_buffers: Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>,
@@ -712,7 +723,10 @@ pub fn allocate_uniforms(
 /// to frame, we avoid having to perform a CPU-side traversal of every mesh
 /// instance every frame.
 pub fn unpack_bins(
-    current_view: ViewQuery<Option<&ViewLightEntities>, Without<SkipGpuPreprocess>>,
+    current_view: ViewQuery<
+        (Option<&ViewLightEntities>, Option<&PointAndSpotShadowViews>),
+        Without<SkipGpuPreprocess>,
+    >,
     view_query: Query<&ExtractedView, Without<SkipGpuPreprocess>>,
     light_query: Query<&LightEntity>,
     batched_instance_buffers: Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>,
@@ -788,7 +802,10 @@ pub fn unpack_bins(
 }
 
 pub fn early_gpu_preprocess(
-    current_view: ViewQuery<Option<&ViewLightEntities>, Without<SkipGpuPreprocess>>,
+    current_view: ViewQuery<
+        (Option<&ViewLightEntities>, Option<&PointAndSpotShadowViews>),
+        Without<SkipGpuPreprocess>,
+    >,
     view_query: Query<
         (
             &ExtractedView,
@@ -980,13 +997,22 @@ pub fn early_gpu_preprocess(
 
 /// A helper function that returns all the shadow cascades that need to be
 /// rendered for the given view, as well as the view itself.
+/// The views a run of a schedule for `view_entity` preprocesses: the view itself, the
+/// directional shadow cascades of a camera, and every point and spot light shadow view for
+/// the [`PointAndSpotShadowRoot`](super::PointAndSpotShadowRoot).
 fn gather_shadow_cascades_for_view(
     view_entity: Entity,
-    shadow_cascade_views: Option<&ViewLightEntities>,
+    (shadow_cascade_views, point_and_spot_shadow_views): (
+        Option<&ViewLightEntities>,
+        Option<&PointAndSpotShadowViews>,
+    ),
     light_query: &Query<&LightEntity>,
 ) -> SmallVec<[Entity; 8]> {
     let mut all_views: SmallVec<[_; 8]> = SmallVec::new();
     all_views.push(view_entity);
+    if let Some(point_and_spot_shadow_views) = point_and_spot_shadow_views {
+        all_views.extend(point_and_spot_shadow_views.0.iter().copied());
+    }
     if let Some(shadow_cascade_views) = shadow_cascade_views {
         all_views.extend(
             shadow_cascade_views
