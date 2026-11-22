@@ -1851,14 +1851,11 @@ pub fn batch_and_prepare_sorted_render_phase<I, GFBD>(
     mut phase_batched_instance_buffers: ResMut<PhaseBatchedInstanceBuffers<I, GFBD::BufferData>>,
     mut phase_indirect_parameters_buffers: ResMut<PhaseIndirectParametersBuffers<I>>,
     mut sorted_render_phases: ResMut<ViewSortedRenderPhases<I>>,
-    mut views: Query<
-        (
-            &ExtractedView,
-            Has<NoIndirectDrawing>,
-            Has<OcclusionCulling>,
-        ),
-        Without<KeptView>,
-    >,
+    mut views: Query<(
+        &ExtractedView,
+        Has<NoIndirectDrawing>,
+        Has<OcclusionCulling>,
+    )>,
     system_param_item: StaticSystemParam<GFBD::Param>,
 ) where
     I: CachedRenderPipelinePhaseItem + SortedPhaseItem,

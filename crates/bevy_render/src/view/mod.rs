@@ -905,8 +905,9 @@ pub struct NoIndirectDrawing;
 /// On a render-world view that is not rendered this frame and whose target keeps what was
 /// last rendered into it, such as the shadow view of a light whose shadow map is kept.
 ///
-/// Its render phases are still queued, so they are right when it is next rendered, but
-/// they are not batched, and no per-frame buffers or bind groups are made for it. Whatever
+/// Its render phases are still queued, so they are right when it is next rendered. With GPU
+/// preprocessing, its binned phases are not batched, their bin buffers are not written and no
+/// preprocessing bind groups are made for it; without, it is batched as any view is. Whatever
 /// renders the view must leave it out while this is on it.
 #[derive(Component, Clone, Copy, Default)]
 pub struct KeptView;
