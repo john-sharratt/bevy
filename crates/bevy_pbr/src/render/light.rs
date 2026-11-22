@@ -25,7 +25,8 @@ use bevy_light::SunDisk;
 use bevy_light::{
     spot_light_clip_from_view, spot_light_world_from_view, AmbientLight, CascadeShadowConfig,
     Cascades, DirectionalLight, DirectionalLightShadowMap, GlobalAmbientLight, PointLight,
-    PointLightShadowMap, RectLight, ShadowFilteringMethod, SpotLight, VolumetricLight,
+    PointLightShadowMap, RectLight, ShadowFilteringMethod, ShadowRedraw, SpotLight,
+    VolumetricLight,
 };
 use bevy_log::warn_once;
 use bevy_material::{
@@ -95,6 +96,9 @@ pub struct ExtractedPointLight {
     pub soft_shadows_enabled: bool,
     /// whether this point light contributes diffuse light to lightmapped meshes
     pub affects_lightmapped_mesh_diffuse: bool,
+    /// Whether its shadow map is to be drawn this frame: always, unless the light has a
+    /// [`ShadowRedraw`] that says not.
+    pub redraw_shadows: bool,
 }
 
 #[derive(Component, Debug)]
@@ -346,6 +350,7 @@ pub fn extract_lights(
                 &CubemapFrusta,
                 Option<&RenderLayers>,
                 Option<&VolumetricLight>,
+                Option<&ShadowRedraw>,
             ),
             Or<(
                 Changed<PointLight>,
@@ -355,6 +360,7 @@ pub fn extract_lights(
                 Changed<RenderLayers>,
                 Changed<CubemapFrusta>,
                 Changed<VolumetricLight>,
+                Changed<ShadowRedraw>,
             )>,
         >,
     >,
@@ -370,6 +376,7 @@ pub fn extract_lights(
                 &Frustum,
                 Option<&RenderLayers>,
                 Option<&VolumetricLight>,
+                Option<&ShadowRedraw>,
             ),
             Or<(
                 Changed<SpotLight>,
@@ -379,6 +386,7 @@ pub fn extract_lights(
                 Changed<RenderLayers>,
                 Changed<Frustum>,
                 Changed<VolumetricLight>,
+                Changed<ShadowRedraw>,
             )>,
         >,
     >,
@@ -477,6 +485,7 @@ pub fn extract_lights(
         frusta,
         maybe_render_layers,
         volumetric_light,
+        shadow_redraw,
     ) in point_lights.iter()
     {
         if !view_visibility.get() {
@@ -590,6 +599,7 @@ pub fn extract_lights(
             soft_shadows_enabled: point_light.soft_shadows_enabled,
             #[cfg(not(feature = "experimental_pbr_pcss"))]
             soft_shadows_enabled: false,
+            redraw_shadows: shadow_redraw.is_none_or(|redraw| redraw.redraw),
         };
         entity_commands.insert((
             extracted_point_light,
@@ -609,6 +619,7 @@ pub fn extract_lights(
         frustum,
         maybe_render_layers,
         volumetric_light,
+        shadow_redraw,
     ) in spot_lights.iter()
     {
         if !view_visibility.get() {
@@ -729,6 +740,7 @@ pub fn extract_lights(
             soft_shadows_enabled: spot_light.soft_shadows_enabled,
             #[cfg(not(feature = "experimental_pbr_pcss"))]
             soft_shadows_enabled: false,
+            redraw_shadows: shadow_redraw.is_none_or(|redraw| redraw.redraw),
         };
         entity_commands.insert((
             extracted_spot_light,
@@ -1000,6 +1012,24 @@ pub struct ShadowView {
     pub pass_name: String,
 }
 
+/// What `prepare_lights` remembers of the point and spot light shadow maps it drew: the
+/// textures they are in, and each light's layer in its texture. A kept shadow map
+/// ([`ShadowRedraw`]) is right only while these are as they were.
+#[derive(Default)]
+pub struct KeptShadows {
+    point_texture: Option<TextureId>,
+    spot_texture: Option<TextureId>,
+    layers: EntityHashMap<u32>,
+}
+
+/// Whether a point or spot light's shadow map is drawn this frame: when it is asked for
+/// (`ShadowRedraw`, or no `ShadowRedraw` at all), or when the map kept from before cannot be
+/// what is wanted: its views were made this frame, its layer in the texture has moved, or
+/// every map is to be drawn anew (a new texture, or pipelines still compiling).
+pub fn shadows_drawn(asked: bool, made: bool, moved: bool, all_anew: bool) -> bool {
+    asked || made || moved || all_anew
+}
+
 /// The render-world root view that every point and spot light shadow view is rendered
 /// under: one run of [`Core3dShadows`] a frame, for this view, renders them all.
 #[derive(Resource, Clone, Copy)]
@@ -1098,11 +1128,13 @@ pub fn prepare_lights(
         mut max_rect_lights_warning_emitted,
         mut max_cascades_per_light_warning_emitted,
         mut live_shadow_mapping_lights,
+        mut kept_shadows,
     ): (
         Local<bool>,
         Local<bool>,
         Local<bool>,
         Local<HashSet<RetainedViewEntity>>,
+        Local<KeptShadows>,
     ),
     (
         mut point_lights,
@@ -1138,10 +1170,11 @@ pub fn prepare_lights(
         Query<&mut DirectionalLightViewEntities>,
     ),
     sorted_cameras: Res<SortedCameras>,
-    (gpu_preprocessing_support, decals, shadow_root): (
+    (gpu_preprocessing_support, decals, shadow_root, pipeline_cache): (
         Res<GpuPreprocessingSupport>,
         Option<Res<RenderClusteredDecals>>,
         Res<PointAndSpotShadowRoot>,
+        Res<PipelineCache>,
     ),
     (existing_shadow_views, mut light_key_cache, mut specialized_shadow_material_pipeline_cache): (
         Query<&ShadowView>,
@@ -1599,9 +1632,20 @@ pub fn prepare_lights(
 
     let mut live_views = EntityHashSet::with_capacity(views_count);
 
-    // Every point and spot light shadow view this frame, which the one run of
-    // `Core3dShadows` renders
+    // Every point and spot light shadow view drawn this frame, which the one run of
+    // `Core3dShadows` renders. A light whose shadow map is kept (`ShadowRedraw`) has its
+    // views left out, and its map stays as it was, unless it cannot be what is wanted: a
+    // texture that is not last frame's holds none of the kept maps, and a map drawn while
+    // pipelines compile may lack what has yet to compile
     let mut point_and_spot_shadow_views = Vec::new();
+    let compiling = pipeline_cache.waiting_pipelines().next().is_some();
+    let point_texture = point_light_depth_texture.texture.id();
+    let spot_texture = directional_light_depth_texture.texture.id();
+    let all_points_anew = compiling || kept_shadows.point_texture != Some(point_texture);
+    let all_spots_anew = compiling || kept_shadows.spot_texture != Some(spot_texture);
+    kept_shadows.point_texture = Some(point_texture);
+    kept_shadows.spot_texture = Some(spot_texture);
+    let last_layers = mem::take(&mut kept_shadows.layers);
 
     // TODO: this should select lights based on relevance to the view instead of the first ones that show up in a query
     for light_entity in point_light_entities
@@ -1626,7 +1670,16 @@ pub fn prepare_lights(
             continue;
         }
 
-        if point_and_spot_light_view_entities.0.is_empty() {
+        // The light's cube in the texture, which its place in this frame's lights says
+        let layer = *global_clusterable_object_meta
+            .entity_to_index
+            .get(light_entity)
+            .unwrap() as u32;
+        kept_shadows.layers.insert(*light_entity, layer);
+        let made = point_and_spot_light_view_entities.0.is_empty();
+        let moved = last_layers.get(light_entity) != Some(&layer);
+
+        if made {
             // For each face of a cube we spawn a light entity
             let light_view_entities: Vec<_> = (0..6).map(|_| commands.spawn_empty().id()).collect();
 
@@ -1646,8 +1699,10 @@ pub fn prepare_lights(
             );
 
             point_and_spot_light_view_entities.0 = light_view_entities;
-        } else if changed_point_lights.get(*light_entity).is_ok() {
-            // Update the point shadow maps with the changes.
+        } else if moved || changed_point_lights.get(*light_entity).is_ok() {
+            // Update the point shadow maps with the changes, and with the cube they are in
+            // where it has moved: a light that has not changed keeps its views, which
+            // name the layers they draw into
             create_point_shadow_maps(
                 &mut commands,
                 &mut point_light_depth_attachments,
@@ -1664,7 +1719,10 @@ pub fn prepare_lights(
             );
         }
 
-        point_and_spot_shadow_views.extend(point_and_spot_light_view_entities.0.iter().copied());
+        if shadows_drawn(light.redraw_shadows, made, moved, all_points_anew) {
+            point_and_spot_shadow_views
+                .extend(point_and_spot_light_view_entities.0.iter().copied());
+        }
 
         // Initialize the shadow render phases. We have to do this even if we've
         // already created the views in order to clear out old data.
@@ -1707,7 +1765,13 @@ pub fn prepare_lights(
         // so the retained view entity must not include the camera.
         let retained_view_entity = RetainedViewEntity::new(*light_main_entity, None, 0);
 
-        if point_and_spot_light_view_entities.0.is_empty() {
+        // The light's layer in the texture it shares with the directional cascades
+        let layer = (num_directional_cascades_enabled + light_index) as u32;
+        kept_shadows.layers.insert(*light_entity, layer);
+        let made = point_and_spot_light_view_entities.0.is_empty();
+        let moved = last_layers.get(light_entity) != Some(&layer);
+
+        if made {
             let view_light_entity = commands.spawn_empty().id();
 
             create_spot_shadow_map(
@@ -1723,7 +1787,7 @@ pub fn prepare_lights(
             );
 
             point_and_spot_light_view_entities.0 = vec![view_light_entity];
-        } else if changed_point_lights.get(*light_entity).is_ok() {
+        } else if moved || changed_point_lights.get(*light_entity).is_ok() {
             create_spot_shadow_map(
                 &mut commands,
                 &mut directional_light_depth_attachments,
@@ -1738,7 +1802,10 @@ pub fn prepare_lights(
             );
         }
 
-        point_and_spot_shadow_views.extend(point_and_spot_light_view_entities.0.iter().copied());
+        if shadows_drawn(light.redraw_shadows, made, moved, all_spots_anew) {
+            point_and_spot_shadow_views
+                .extend(point_and_spot_light_view_entities.0.iter().copied());
+        }
 
         shadow_render_phases.prepare_for_new_frame(
             retained_view_entity,
@@ -3245,5 +3312,21 @@ pub fn extract_shadow_lod_origin(
             render_shadow_lod_origin.0 = global_transform.translation();
         }
         None => render_shadow_lod_origin.0 = Default::default(),
+    }
+}
+
+#[cfg(test)]
+mod redraw_tests {
+    use super::*;
+
+    #[test]
+    fn a_kept_shadow_map_is_drawn_only_when_asked_or_when_it_cannot_be_right() {
+        // Kept, and nothing has made it wrong: not drawn
+        assert!(!shadows_drawn(false, false, false, false));
+        // Asked for, made this frame, moved in the texture, or everything anew: drawn
+        assert!(shadows_drawn(true, false, false, false));
+        assert!(shadows_drawn(false, true, false, false));
+        assert!(shadows_drawn(false, false, true, false));
+        assert!(shadows_drawn(false, false, false, true));
     }
 }
