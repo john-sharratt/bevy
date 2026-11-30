@@ -405,77 +405,104 @@ pub fn check_dir_light_mesh_visibility(
 
         let view_mask = maybe_view_mask.unwrap_or_default();
 
-        for (view, view_frusta) in &frusta.frusta {
-            // Resize any per-thread buffer left at a stale state from a prior frame.
-            // Threads receiving no work this frame won't run the `init` closure from `par_iter`, and without this
-            // their buffer might be indexed out-of-bounds during collection if the number of cascades has increased.
-            for thread_queue in view_visible_entities_queue.iter_mut() {
-                thread_queue.resize(view_frusta.len(), Vec::default());
-            }
+        // Each view's cascades, and where the first of them stands among all the light's
+        // cascades: every mesh is visited once for the light, and tested against every cascade
+        // of every view in turn, rather than visited once for each view
+        let mut cascades = 0;
+        let views: Vec<(Entity, &Vec<Frustum>, usize)> = frusta
+            .frusta
+            .iter()
+            .map(|(view, view_frusta)| {
+                let first = cascades;
+                cascades += view_frusta.len();
+                (*view, view_frusta, first)
+            })
+            .collect();
 
-            visible_entity_query.par_iter().for_each_init(
-                || {
-                    let mut entities = view_visible_entities_queue.borrow_local_mut();
-                    entities.resize(view_frusta.len(), Vec::default());
-                    (defer_visible_entities_queue.borrow_local_mut(), entities)
-                },
-                |(defer_visible_entities_local_queue, view_visible_entities_local_queue),
-                 (
-                    entity,
-                    inherited_visibility,
-                    maybe_entity_mask,
-                    maybe_aabb,
-                    maybe_transform,
-                    has_visibility_range,
-                    has_no_frustum_culling,
-                )| {
-                    if !inherited_visibility.get() {
-                        return;
-                    }
+        // Resize any per-thread buffer left at a stale state from a prior frame.
+        // Threads receiving no work this frame won't run the `init` closure from `par_iter`, and
+        // without this their buffer might be indexed out-of-bounds during collection if the
+        // number of cascades has increased.
+        for thread_queue in view_visible_entities_queue.iter_mut() {
+            thread_queue.resize(cascades, Vec::default());
+        }
 
-                    let entity_mask = maybe_entity_mask.unwrap_or_default();
-                    if !view_mask.intersects(entity_mask) {
-                        return;
-                    }
+        visible_entity_query.par_iter().for_each_init(
+            || {
+                let mut entities = view_visible_entities_queue.borrow_local_mut();
+                entities.resize(cascades, Vec::default());
+                (defer_visible_entities_queue.borrow_local_mut(), entities)
+            },
+            |(defer_visible_entities_local_queue, cascade_visible_entities_local_queue),
+             (
+                entity,
+                inherited_visibility,
+                maybe_entity_mask,
+                maybe_aabb,
+                maybe_transform,
+                has_visibility_range,
+                has_no_frustum_culling,
+            )| {
+                if !inherited_visibility.get() {
+                    return;
+                }
 
+                let entity_mask = maybe_entity_mask.unwrap_or_default();
+                if !view_mask.intersects(entity_mask) {
+                    return;
+                }
+
+                // Where the mesh stands in the world, worked out once for every cascade
+                let placed = match (maybe_aabb, maybe_transform) {
+                    (Some(aabb), Some(transform)) => Some((aabb, transform.affine())),
+                    _ => None,
+                };
+                let mut visible = false;
+                for (view, view_frusta, first) in views.iter() {
                     // Check visibility ranges.
                     if has_visibility_range
                         && visible_entity_ranges.is_some_and(|visible_entity_ranges| {
                             !visible_entity_ranges.entity_is_in_range_of_view(entity, *view)
                         })
                     {
-                        return;
+                        continue;
                     }
 
-                    if let (Some(aabb), Some(transform)) = (maybe_aabb, maybe_transform) {
-                        let mut visible = false;
-                        for (frustum, frustum_visible_entities) in view_frusta
-                            .iter()
-                            .zip(view_visible_entities_local_queue.iter_mut())
-                        {
-                            // Disable near-plane culling, as a shadow caster could lie before the near plane.
-                            if !has_no_frustum_culling
-                                && !frustum.intersects_obb(aabb, &transform.affine(), false, true)
+                    let queues = &mut cascade_visible_entities_local_queue
+                        [*first..*first + view_frusta.len()];
+                    match placed {
+                        Some((aabb, world_from_local)) => {
+                            for (frustum, frustum_visible_entities) in
+                                view_frusta.iter().zip(queues.iter_mut())
                             {
-                                continue;
-                            }
-                            visible = true;
+                                // Disable near-plane culling, as a shadow caster could lie
+                                // before the near plane.
+                                if !has_no_frustum_culling
+                                    && !frustum.intersects_obb(aabb, &world_from_local, false, true)
+                                {
+                                    continue;
+                                }
+                                visible = true;
 
-                            frustum_visible_entities.push(entity);
+                                frustum_visible_entities.push(entity);
+                            }
                         }
-                        if visible {
-                            defer_visible_entities_local_queue.push(entity);
-                        }
-                    } else {
-                        defer_visible_entities_local_queue.push(entity);
-                        for frustum_visible_entities in view_visible_entities_local_queue.iter_mut()
-                        {
-                            frustum_visible_entities.push(entity);
+                        None => {
+                            visible = true;
+                            for frustum_visible_entities in queues.iter_mut() {
+                                frustum_visible_entities.push(entity);
+                            }
                         }
                     }
-                },
-            );
-            // collect entities from parallel queue
+                }
+                if visible {
+                    defer_visible_entities_local_queue.push(entity);
+                }
+            },
+        );
+
+        // collect entities from parallel queue
+        for (view, _, first) in views.iter() {
             for (view_dest_index, view_dest) in visible_entities
                 .entities
                 .get_mut(view)
@@ -487,7 +514,7 @@ pub fn check_dir_light_mesh_visibility(
                 for thread_entity_queue in view_visible_entities_queue.iter_mut() {
                     view_dest
                         .entities
-                        .append(&mut thread_entity_queue[view_dest_index]);
+                        .append(&mut thread_entity_queue[first + view_dest_index]);
                 }
                 view_dest.shrink();
                 view_dest.entities.sort_unstable();
@@ -797,4 +824,68 @@ pub fn get_shadow_lod_origin(
     };
 
     None
+}
+
+#[cfg(test)]
+mod dir_light_visibility_tests {
+    use super::*;
+    use bevy_ecs::{entity::EntityHashMap, system::RunSystemOnce};
+
+    #[test]
+    fn every_cascade_of_every_view_lists_the_casters_on_the_lights_layers() {
+        let mut world = World::new();
+        let (first_view, second_view) = (world.spawn_empty().id(), world.spawn_empty().id());
+        let mut frusta = EntityHashMap::default();
+        frusta.insert(first_view, vec![Frustum::default(); 2]);
+        frusta.insert(second_view, vec![Frustum::default(); 3]);
+        let light = DirectionalLight {
+            shadow_maps_enabled: true,
+            ..Default::default()
+        };
+        world.spawn((
+            light,
+            CascadesFrusta { frusta },
+            CascadesVisibleEntities::default(),
+            RenderLayers::layer(0),
+            ViewVisibility::VISIBLE,
+        ));
+        let mesh = |world: &mut World, layers: RenderLayers| {
+            let parts = (
+                Mesh3d::default(),
+                InheritedVisibility::VISIBLE,
+                ViewVisibility::default(),
+                layers,
+                GlobalTransform::default(),
+                Aabb::default(),
+                NoFrustumCulling,
+            );
+            world.spawn(parts).id()
+        };
+        let caster = mesh(&mut world, RenderLayers::layer(0));
+        let elsewhere = mesh(&mut world, RenderLayers::layer(1));
+        let no_shadow = mesh(&mut world, RenderLayers::layer(0));
+        world.entity_mut(no_shadow).insert(NotShadowCaster);
+        // A caster with no aabb is in every cascade
+        let unbounded = mesh(&mut world, RenderLayers::layer(0));
+        world.entity_mut(unbounded).remove::<Aabb>();
+
+        world
+            .run_system_once(check_dir_light_mesh_visibility)
+            .unwrap();
+
+        let mut casters = vec![caster, unbounded];
+        casters.sort_unstable();
+        let mut lights = world.query::<&CascadesVisibleEntities>();
+        let visible = lights.single(&world).unwrap();
+        for (view, cascades) in [(first_view, 2), (second_view, 3)] {
+            let listed = &visible.entities[&view];
+            assert_eq!(listed.len(), cascades);
+            for cascade in listed {
+                assert_eq!(cascade.entities, casters);
+            }
+        }
+        let seen = |entity| world.get::<ViewVisibility>(entity).unwrap().get();
+        assert!(seen(caster) && seen(unbounded));
+        assert!(!seen(elsewhere) && !seen(no_shadow));
+    }
 }
