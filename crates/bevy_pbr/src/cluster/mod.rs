@@ -253,6 +253,9 @@ pub struct ViewClusterBindings {
     n_indices: usize,
     n_offsets: usize,
     buffers: ViewClusterBuffers,
+    /// Zeroes, kept to be copied into the buffers when GPU clustering asks for them zeroed
+    /// again at the size they already are ([`Self::zero_for_gpu_clustering`]).
+    zeroes: Vec<u8>,
 }
 
 pub fn init_global_clusterable_object_meta(
@@ -591,7 +594,52 @@ impl ViewClusterBindings {
             n_indices: 0,
             n_offsets: 0,
             buffers: ViewClusterBuffers::new(buffer_binding_type),
+            zeroes: Vec::new(),
         }
+    }
+
+    /// Makes the bindings ready for GPU clustering of `clusters` clusters with room for
+    /// `indices` indices, every one of them zero, as [`Self::clear`], [`Self::reserve_clusters`],
+    /// [`Self::reserve_indices`] and [`Self::write_buffers`] do on new bindings.
+    ///
+    /// Where the bindings were made ready at the same size before, the buffers they hold are
+    /// kept and the zeroes are copied into them as they are: the GPU starts from the same zeroed
+    /// buffers, and nothing is encoded again or allocated anew. The count pass adds to the
+    /// offsets and counts, so they must be zero again each frame.
+    pub fn zero_for_gpu_clustering(
+        &mut self,
+        clusters: usize,
+        indices: usize,
+        render_device: &RenderDevice,
+        render_queue: &RenderQueue,
+    ) {
+        let offsets_size = (clusters * size_of::<GpuClusterOffsetAndCounts>()) as u64;
+        let indices_size = (indices * size_of::<u32>()) as u64;
+        if let ViewClusterBuffers::Storage {
+            clusterable_object_index_lists,
+            cluster_offsets_and_counts,
+        } = &self.buffers
+            && self.n_offsets == clusters
+            && self.n_indices == indices
+            && let Some(offsets) = cluster_offsets_and_counts.buffer()
+            && let Some(lists) = clusterable_object_index_lists.buffer()
+            && offsets.size() == offsets_size
+            && lists.size() == indices_size
+        {
+            let most = offsets_size.max(indices_size) as usize;
+            if self.zeroes.len() < most {
+                self.zeroes.resize(most, 0);
+            }
+            render_queue.write_buffer(offsets, 0, &self.zeroes[..offsets_size as usize]);
+            render_queue.write_buffer(lists, 0, &self.zeroes[..indices_size as usize]);
+            return;
+        }
+        self.n_indices = 0;
+        self.n_offsets = 0;
+        self.clear();
+        self.reserve_clusters(clusters);
+        self.reserve_indices(indices);
+        self.write_buffers(render_device, render_queue);
     }
 
     pub fn clear(&mut self) {
