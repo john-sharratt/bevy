@@ -1437,6 +1437,16 @@ fn prepare_cluster_dummy_textures(
     mut texture_cache: ResMut<TextureCache>,
 ) {
     for (view_entity, view_cluster_config) in &views_query {
+        // A view that asked for no clusters (`ClusterConfig::None`) has
+        // nothing to rasterize, and a texture of no size can't be made for it.
+        // Without the dummy texture `cluster_on_gpu` leaves the view alone.
+        if view_cluster_config.dimensions.x == 0 || view_cluster_config.dimensions.y == 0 {
+            commands
+                .entity(view_entity)
+                .remove::<ViewClusteringDummyTexture>();
+            continue;
+        }
+
         let dummy_texture = texture_cache.get(
             &render_device,
             TextureDescriptor {
