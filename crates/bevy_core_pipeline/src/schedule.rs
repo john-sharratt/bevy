@@ -30,7 +30,7 @@ use bevy_render::{
     },
     renderer::{CurrentView, PendingCommandBuffers, RenderDevice, RenderQueue},
     sync_world::MainEntity,
-    view::ExtractedWindow,
+    view::{ExtractedWindow, KeptView},
 };
 
 /// Schedule label for the Core 3D rendering pipeline.
@@ -222,6 +222,10 @@ pub fn camera_driver(
                 let Some(camera) = world.get::<ExtractedCamera>(camera_entity) else {
                     continue;
                 };
+                // A kept camera renders nothing this frame: its target keeps the last picture
+                if world.get::<KeptView>(camera_entity).is_some() {
+                    continue;
+                }
 
                 schedule = camera.schedule;
                 let target = camera.target.clone();
@@ -363,4 +367,75 @@ pub(crate) fn handle_uncovered_swap_chains(world: &mut World) {
     }
 
     render_queue.submit([encoder.finish()]);
+}
+
+#[cfg(test)]
+mod tests {
+    use bevy_camera::{CameraOutputMode, ClearColorConfig, MsaaWriteback};
+    use bevy_ecs::system::RunSystemOnce;
+    use bevy_render::camera::SortedCamera;
+
+    use super::*;
+
+    #[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
+    struct CameraGraph;
+
+    /// The views the camera graph was run for.
+    #[derive(Resource, Default)]
+    struct Rendered(Vec<Entity>);
+
+    fn camera(world: &mut World, order: isize) -> Entity {
+        world
+            .spawn(ExtractedCamera {
+                target: None,
+                physical_viewport_size: None,
+                physical_target_size: None,
+                viewport: None,
+                schedule: CameraGraph.intern(),
+                order,
+                output_mode: CameraOutputMode::default(),
+                msaa_writeback: MsaaWriteback::default(),
+                clear_color: ClearColorConfig::Default,
+                sorted_camera_index_for_target: 0,
+                exposure: 1.0,
+                hdr: false,
+            })
+            .id()
+    }
+
+    #[test]
+    fn a_kept_camera_is_not_rendered_and_the_others_are() {
+        let mut world = World::new();
+        world.init_resource::<Rendered>();
+        let mut graph = Schedule::new(CameraGraph);
+        graph.add_systems(|view: Res<CurrentView>, mut rendered: ResMut<Rendered>| {
+            rendered.0.push(view.0);
+        });
+        world.add_schedule(graph);
+
+        let drawn = camera(&mut world, 0);
+        let kept = camera(&mut world, 1);
+        world.entity_mut(kept).insert(KeptView);
+        world.insert_resource(SortedCameras(
+            [drawn, kept]
+                .into_iter()
+                .enumerate()
+                .map(|(order, entity)| SortedCamera {
+                    entity,
+                    order: order as isize,
+                    target: None,
+                    output_mode: CameraOutputMode::default(),
+                })
+                .collect(),
+        ));
+
+        world.run_system_once(camera_driver).unwrap();
+        assert_eq!(world.resource::<Rendered>().0, vec![drawn]);
+
+        // Kept no longer, it is rendered again
+        world.entity_mut(kept).remove::<KeptView>();
+        world.resource_mut::<Rendered>().0.clear();
+        world.run_system_once(camera_driver).unwrap();
+        assert_eq!(world.resource::<Rendered>().0, vec![drawn, kept]);
+    }
 }
