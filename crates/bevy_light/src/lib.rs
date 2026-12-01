@@ -75,7 +75,7 @@ pub mod prelude {
     pub use crate::{
         light_consts, AmbientLight, DirectionalLight, EnvironmentMapLight,
         GeneratedEnvironmentMapLight, GlobalAmbientLight, LightProbe, PointLight, RectLight,
-        SpotLight,
+        ShadowRedraw, SpotLight,
     };
 
     #[doc(hidden)]
@@ -280,6 +280,27 @@ pub struct NotShadowReceiver;
 #[derive(Debug, Component, Reflect, Default, Clone)]
 #[reflect(Component, Default, Debug)]
 pub struct TransmittedShadowReceiver;
+
+/// Add this component to a [`PointLight`] or a [`SpotLight`] that casts shadows to say when
+/// its shadow map is drawn: only while [`ShadowRedraw::redraw`] is `true`, and otherwise
+/// it is kept as it was last drawn. A light without it has its shadow map drawn every
+/// frame.
+///
+/// A shadow map holds what the light sees from where it stands, so it stays right for as
+/// long as neither the light nor anything it sees has moved, whatever the cameras do. The app
+/// knows when that is, and redraws a light that has moved or changed its range, or whose
+/// casters have moved: Bevy does not redraw for those, since an app that moves its whole
+/// world together (to keep the camera near the origin, say) moves every light and caster
+/// without changing a shadow. Bevy redraws a kept shadow map on its own
+/// when it could not be what is wanted: when the light's views are made, when the light's
+/// place in the shadow map texture moves, when the texture is a new one, and while
+/// pipelines are still being compiled (a map drawn then may lack what has yet to compile).
+#[derive(Debug, Component, Reflect, Clone, Copy, PartialEq, Eq, Default)]
+#[reflect(Component, Default, Debug, PartialEq, Clone)]
+pub struct ShadowRedraw {
+    /// Whether the shadow map is drawn this frame, and every frame while it stays `true`.
+    pub redraw: bool,
+}
 
 /// Add this component to a [`Camera3d`]
 /// to control how to anti-alias shadow edges.

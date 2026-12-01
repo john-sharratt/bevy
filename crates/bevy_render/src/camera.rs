@@ -10,7 +10,7 @@ use crate::{
     sync_world::{MainEntity, MainEntityHashSet, RenderEntity, SyncToRenderWorld},
     texture::{GpuImage, ManualTextureViews},
     view::{
-        ColorGrading, ExtractedView, ExtractedWindow, Msaa, NoIndirectDrawing,
+        ColorGrading, ExtractedView, ExtractedWindow, KeptView, Msaa, NoIndirectDrawing,
         RenderExtractedVisibleEntities, RenderVisibleEntities, RenderVisibleEntitiesClass,
         ResolvedCompositingSpace, RetainedViewEntity, ViewUniformOffset,
         VisibilityExtractionSystemParam,
@@ -24,8 +24,9 @@ use bevy_camera::{
     primitives::Frustum,
     visibility::{self, RenderLayers, VisibleEntities},
     Camera, Camera2d, Camera3d, CameraMainTextureUsages, CameraOutputMode, CameraUpdateSystems,
-    ClearColor, ClearColorConfig, CompositingSpace, Exposure, Hdr, ManualTextureViewHandle,
-    MsaaWriteback, NormalizedRenderTarget, Projection, RenderTarget, RenderTargetInfo, Viewport,
+    ClearColor, ClearColorConfig, CompositingSpace, Exposure, Hdr, KeptCamera,
+    ManualTextureViewHandle, MsaaWriteback, NormalizedRenderTarget, Projection, RenderTarget,
+    RenderTargetInfo, Viewport,
 };
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
@@ -493,6 +494,7 @@ pub fn extract_cameras(
                 Option<&RenderLayers>,
                 Option<&Projection>,
                 Has<NoIndirectDrawing>,
+                Has<KeptCamera>,
             ),
         )>,
     >,
@@ -519,6 +521,7 @@ pub fn extract_cameras(
         Projection,
         NoIndirectDrawing,
         ViewUniformOffset,
+        KeptView,
     );
 
     for (
@@ -540,6 +543,7 @@ pub fn extract_cameras(
             render_layers,
             projection,
             no_indirect_drawing,
+            kept,
         ),
     ) in query.iter()
     {
@@ -697,6 +701,15 @@ pub fn extract_cameras(
                 commands.insert(NoIndirectDrawing);
             } else {
                 commands.remove::<NoIndirectDrawing>();
+            }
+
+            // A camera kept this frame is extracted as any active camera is, its view marked
+            // kept: its phases are queued but not batched, and `camera_driver` renders nothing
+            // for it, so its target keeps the last picture
+            if kept {
+                commands.insert(KeptView);
+            } else {
+                commands.remove::<KeptView>();
             }
         };
     }

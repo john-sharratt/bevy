@@ -1042,6 +1042,20 @@ impl Default for RenderTarget {
     }
 }
 
+/// On an active camera that is not rendered this frame: its target keeps the picture last
+/// rendered into it.
+///
+/// Everything the renderer keeps for the camera from one frame to the next stays as it is: the
+/// entities it sees, its queued render phases, its lights' shadow views, its textures. So it is
+/// rendered again the frame this is taken off at the cost of what changed meanwhile. Turning
+/// [`Camera::is_active`] off instead throws all of that away, and it is built again from
+/// nothing when the camera is turned back on.
+///
+/// For a camera that renders to an image: a window's swap chain is not kept between frames.
+#[derive(Component, Clone, Copy, Default, Debug, Reflect)]
+#[reflect(Component, Default, Clone)]
+pub struct KeptCamera;
+
 /// This component lets you control the [`TextureUsages`] field of the main texture generated for the camera
 #[derive(Component, Clone, Copy, Reflect)]
 #[reflect(opaque)]
