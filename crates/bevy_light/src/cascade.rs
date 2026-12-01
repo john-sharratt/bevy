@@ -1,6 +1,6 @@
 //! Provides shadow cascade configuration and construction helpers.
 
-use bevy_camera::{Camera, Projection};
+use bevy_camera::{visibility::RenderLayers, Camera, Projection};
 use bevy_ecs::{entity::EntityHashMap, prelude::*};
 use bevy_math::{ops, Mat4, Vec3A, Vec4};
 use bevy_reflect::prelude::*;
@@ -193,32 +193,47 @@ pub struct Cascade {
 }
 
 /// Sets up [`Cascades`] for all shadow mapped [`DirectionalLight`]s.
+///
+/// A light has cascades only for the active cameras whose [`RenderLayers`] meet its own: a
+/// camera on other layers is not lit by it and renders none of its shadows, so cascades fitted
+/// to that camera, and the meshes culled against them each frame, would be for nothing.
 pub fn build_directional_light_cascades(
     directional_light_shadow_map: Res<DirectionalLightShadowMap>,
-    views: Query<(Entity, &GlobalTransform, &Projection, &Camera)>,
+    views: Query<(
+        Entity,
+        &GlobalTransform,
+        &Projection,
+        &Camera,
+        Option<&RenderLayers>,
+    )>,
     mut lights: Query<(
         &GlobalTransform,
         &DirectionalLight,
         &CascadeShadowConfig,
         &mut Cascades,
+        Option<&RenderLayers>,
     )>,
 ) {
+    let default_layers = RenderLayers::default();
     let views = views
         .iter()
-        .filter_map(|(entity, transform, projection, camera)| {
+        .filter_map(|(entity, transform, projection, camera, layers)| {
             if camera.is_active {
-                Some((entity, projection, transform.to_matrix()))
+                let layers = layers.unwrap_or(&default_layers);
+                Some((entity, projection, transform.to_matrix(), layers))
             } else {
                 None
             }
         })
         .collect::<Vec<_>>();
 
-    for (transform, directional_light, cascades_config, mut cascades) in &mut lights {
+    for (transform, directional_light, cascades_config, mut cascades, light_layers) in &mut lights
+    {
         if !directional_light.shadow_maps_enabled {
             continue;
         }
         cascades.cascades.clear();
+        let light_layers = light_layers.unwrap_or(&default_layers);
 
         // It is very important to the numerical and thus visual stability of shadows that
         // `world_from_light` has orthogonal upper-left 3x3 and zero translation.
@@ -230,7 +245,10 @@ pub fn build_directional_light_cascades(
         // The transpose is the inverse for orthogonal matrices.
         let light_from_world = world_from_light.transpose();
 
-        for (view_entity, projection, world_from_view) in views.iter().copied() {
+        for (view_entity, projection, world_from_view, view_layers) in views.iter().copied() {
+            if !view_layers.intersects(light_layers) {
+                continue;
+            }
             let light_view_from_camera = light_from_world * world_from_view;
             let overlap_factor = 1.0 - cascades_config.overlap_proportion;
             let far_bounds = cascades_config.bounds.iter();
@@ -332,5 +350,81 @@ fn calculate_cascade(
         clip_from_cascade,
         clip_from_world,
         texel_size: cascade_texel_size,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bevy_ecs::system::RunSystemOnce;
+
+    use super::*;
+
+    #[test]
+    fn a_light_has_cascades_only_for_the_cameras_on_its_layers() {
+        let mut world = World::new();
+        world.insert_resource(DirectionalLightShadowMap::default());
+        let camera = |world: &mut World, layers: Option<RenderLayers>| {
+            let mut camera = world.spawn((
+                Camera::default(),
+                GlobalTransform::default(),
+                Projection::default(),
+            ));
+            if let Some(layers) = layers {
+                camera.insert(layers);
+            }
+            camera.id()
+        };
+        let on_its_layer = camera(&mut world, Some(RenderLayers::layer(1)));
+        let on_another = camera(&mut world, Some(RenderLayers::layer(2)));
+        let on_the_default = camera(&mut world, None);
+        let inactive = world
+            .spawn((
+                Camera {
+                    is_active: false,
+                    ..Default::default()
+                },
+                GlobalTransform::default(),
+                Projection::default(),
+                RenderLayers::layer(1),
+            ))
+            .id();
+
+        let light = |world: &mut World, layers: Option<RenderLayers>| {
+            let mut light = world.spawn((
+                DirectionalLight {
+                    shadow_maps_enabled: true,
+                    ..Default::default()
+                },
+                GlobalTransform::default(),
+                CascadeShadowConfig::default(),
+                Cascades::default(),
+            ));
+            if let Some(layers) = layers {
+                light.insert(layers);
+            }
+            light.id()
+        };
+        let lit_on_layer_one = light(&mut world, Some(RenderLayers::layer(1)));
+        let lit_on_the_default = light(&mut world, None);
+
+        world
+            .run_system_once(build_directional_light_cascades)
+            .unwrap();
+
+        let cascaded_for = |world: &World, light: Entity| {
+            let mut views: Vec<Entity> = world
+                .get::<Cascades>(light)
+                .unwrap()
+                .cascades
+                .keys()
+                .copied()
+                .collect();
+            views.sort();
+            views
+        };
+        assert_eq!(cascaded_for(&world, lit_on_layer_one), vec![on_its_layer]);
+        assert_eq!(cascaded_for(&world, lit_on_the_default), vec![on_the_default]);
+        assert!(!cascaded_for(&world, lit_on_layer_one).contains(&on_another));
+        assert!(!cascaded_for(&world, lit_on_layer_one).contains(&inactive));
     }
 }
