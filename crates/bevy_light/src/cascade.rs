@@ -227,8 +227,7 @@ pub fn build_directional_light_cascades(
         })
         .collect::<Vec<_>>();
 
-    for (transform, directional_light, cascades_config, mut cascades, light_layers) in &mut lights
-    {
+    for (transform, directional_light, cascades_config, mut cascades, light_layers) in &mut lights {
         if !directional_light.shadow_maps_enabled {
             continue;
         }
@@ -423,7 +422,10 @@ mod tests {
             views
         };
         assert_eq!(cascaded_for(&world, lit_on_layer_one), vec![on_its_layer]);
-        assert_eq!(cascaded_for(&world, lit_on_the_default), vec![on_the_default]);
+        assert_eq!(
+            cascaded_for(&world, lit_on_the_default),
+            vec![on_the_default]
+        );
         assert!(!cascaded_for(&world, lit_on_layer_one).contains(&on_another));
         assert!(!cascaded_for(&world, lit_on_layer_one).contains(&inactive));
     }
